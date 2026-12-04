@@ -1,0 +1,53 @@
+# Especificación Completa de Automatización — Invernadero de Albahaca
+
+## 1. Contexto y Alcance (Modo 100 % Virtual / Local)
+* **Objetivo:** Desarrollar todo el cerebro agronómico y de control dentro de `automatización/` (conectado a **PostgreSQL 18 local**, sin Supabase en la nube por ahora) más la actualización segura del firmware `main.cpp`.
+* **Sin hardware físico:** No realizaré pruebas con la placa física. Todo el flujo debe validarse de extremo a extremo en `localhost` (`127.0.0.1`) mediante un **gemelo virtual del ESP32 en Node.js** conectado al broker MQTT local (`backend/scripts/broker.js` en el puerto `1883`, sin TLS), y dejando `main.cpp` validado por compilación limpia con PlatformIO (`pio run`) para el equipo de Hardware.
+
+## 2. Decisiones Técnicas Cerradas
+* **Stack de `automatización/`:** Node.js (ESM, mismo estándar que `backend/`), usando `pg` (conexión TCP directa a PostgreSQL 18 + `LISTEN/NOTIFY` nativo), `mqtt` y `node --test`.
+* **Actuador físico único:** `bomba_riego` conectada en `GPIO 27` (`PIN_RELEVADOR = 27`) de `esp32doit-devkit-v1`. No existen extractores, ventiladores ni calefactores conectados físicamente.
+* **Módulo de IA (Paso 6, opcional):** Se implementa únicamente al terminar y validar el Paso 5. Operará **solo en modo asesor** (`inv.prediccion_ia`: `RECOMENDACION` y `ANOMALIA`) y **nunca** emitirá comandos físicos directos sobre `bomba_riego`.
+
+## 3. Matriz Agronómica (`inv.umbral`) y Reglas de Control (`albahaca`)
+
+### A. Umbrales a cargar/validar en `inv.umbral`
+* **`temperatura_aire` (DHT22 — `GPIO 4`, nuevo en seed):** `min_critico = 10.0 °C`, `min_optimo = 18.0 °C`, `max_optimo = 25.0 °C`, `max_critico = 30.0 °C`.
+* **`humedad_aire` (DHT22 — `GPIO 4`, nuevo en seed):** `min_optimo = 50.0 %`, `max_optimo = 70.0 %`, `max_critico = 85.0 %` (más alerta de ambiente seco `< 50.0 %`).
+* **`humedad_suelo` (3 capacitivos — `GPIO 32, 33, 34`):** riego `< 35.0 %`, óptimo `35.0–75.0 %`, inundación `> 75.0 %`.
+* **`temperatura_suelo` (DS18B20 — `GPIO 5`):** óptimo `15.0–28.0 °C` (frío `< 15.0 °C`, sobrecalentado `> 28.0 °C`).
+* **`iluminancia` (BH1750 I2C — `GPIO 21, 22`):** óptimo `2,000–15,000 lx` (sombra `< 2,000 lx`, sol extremo `> 15,000 lx`).
+* **`nivel_tanque` (HC-SR04 — `GPIO 19, 18`):** crítico bomba en seco `<= 15.0 %`, seguro `16.0–84.0 %`, máximo `>= 85.0 %`.
+
+### B. Jerarquía estricta de evaluación sobre `bomba_riego` (`GPIO 27`)
+1. **Prioridad 1 — Protección Tanque Vacío / Falla Ultrasónico (`nivel_tanque <= 15 %` o `ERROR_ULTRASONICO`):**
+   * Emitir `ALERTA_BOMBA_EN_SECO` (o `FALLA_SENSOR`), forzar `APAGAR` inmediato (incluso si `actuador.modo = 'MANUAL'`), cancelar comandos `PENDIENTE`/`ENVIADO` y bloquear cualquier encendido.
+2. **Prioridad 2 — Protección por Inundación (`humedad_suelo > 75 %` en cualquier sensor válido):**
+   * Emitir `PELIGRO_INUNDACION`, forzar `APAGAR` inmediato y bloquear riego hasta que baje de `70 %`.
+3. **Prioridad 3 — Inhibiciones Cruzadas por Clima (sin extractores ni calefacción):**
+   * **Frío extremo (`temperatura_aire < 10.0 °C` o `temperatura_suelo < 15.0 °C`):** Registrar alerta `ALERTA_FRIO_CRITICO` y **bloquear riego**.
+   * **Riesgo de hongos (`humedad_aire > 85.0 %`):** Registrar alerta `ALERTA_HUMEDAD_ALTA_HONGOS` e **inhibir riego automático** para no elevar más la humedad ambiental.
+   * **Calor extremo (`temperatura_aire > 30.0 °C`) o ambiente seco (`humedad_aire < 50.0 %`):** Registrar alerta en BD/consola sin activar actuadores.
+4. **Prioridad 4 — Riego Automático Normal (`humedad_suelo < 35 %` en al menos un sensor válido):**
+   * Si `actuador.modo = 'AUTOMATICO'`, tanque `> 15 %`, `humedad_aire <= 85 %`, `temperatura_aire >= 10.0 °C`, sin fallas de sensor y fuera de cooldown (`espera_s`), insertar comando `ENCENDER` en `inv.comando_actuador` con `duracion_s = 10` y `espera_s = 300`.
+
+## 4. Candados Técnicos Obligatorios (Cero Accidentes)
+1. **Contrato JSON invariable:** Conservar exactamente las llaves actuales que ingesta `inv.fn_ingestar_paquete` (`humedad_pct` en `ambiente`, `nivel_pct` en `tanque_agua`, etc.).
+2. **Corrección de bugs en `main.cpp`:**
+   * Eliminar la llave de cierre `}` suelta ubicada entre el cierre de `suelo_superficie` (`]`) y `sensores` (`}`).
+   * Corregir el texto corrupto `"SOM সাংস্কৃতিক_EXCESIVA"` por `"SOMBRA_EXCESIVA"`.
+   * Validar fallo de lectura del ultrasónico `HC-SR04`: si `pulseIn(ECHO_PIN, HIGH)` devuelve `0`, reportar `"ERROR_ULTRASONICO"` y `nivel_pct = 0` (evitando que `0 cm` se mapee como `100 %` lleno).
+3. **Apagado autónomo en ESP32 (`millis()`):** Al recibir `{"id": 12, "actuador": "bomba_riego", "accion": "ENCENDER", "duracion_s": 10}` en `procesarComandoEntrante()`, encender `GPIO 27` y apagarlo localmente al cumplirse `duracion_s` sin depender de una segunda orden remota.
+4. **Candado físico local en `loop()`:** Forzar `digitalWrite(PIN_RELEVADOR, LOW)` de inmediato si `nivel_pct <= 15` o hay error de ultrasónico, anulando cualquier temporizador activo.
+5. **Sin sobrescritura en `construirJSON()`:** Eliminar cualquier lógica local de auto-riego dentro de `construirJSON()` para no interferir con comandos remotos.
+6. **Resiliencia del motor:** Combinar `LISTEN` con polling de respaldo cada 3–5 s, expirar comandos atorados (`PENDIENTE`/`ENVIADO` -> `FALLIDO`) y alinear `inv.nodo.intervalo_ms` con el intervalo de envío del ESP32.
+
+## 5. Plan de Ejecución Controlado
+* **Paso 1 — BD Local:** Configurar `LOCAL_DB_URL` en `backend/.env`, levantar PostgreSQL 18 local ejecutando en orden `stub_supabase.sql`, `invernadero_bd.sql` y `supabase.sql`, y verificar con `npm run test:bd` y `npm test`.
+* **Paso 2 — Estructura `automatización/`:** Inicializar `package.json` (ESM) con `pg` y `mqtt`, `.env.example`, `.gitignore`, estructura modular (`src/`, `test/`, `sql/`) y script `npm run check` para validar conexión y catálogos.
+* **Paso 3 — Carga Agronómica:** Ejecutar script SQL en `automatización/sql/` para insertar `temperatura_aire` y `humedad_aire` en `inv.umbral`, registrar `GPIO 27` en `bomba_riego` y configurar las reglas priorizadas en `inv.regla_automatizacion`.
+* **Paso 4 — Motor de Reglas + Puente Local + Gemelo Virtual ESP32:** Implementar el evaluador de reglas, el puente MQTT ↔ PostgreSQL local (`fn_ingestar_paquete` y despacho por `LISTEN canal_comandos`) y un **simulador virtual del ESP32 en Node.js** (`simulador_esp32.js`) que publique telemetría, escuche `TOPIC_COMANDOS`, respete `duracion_s` y el candado de tanque `<= 15 %`, y devuelva `CONFIRMADO` en `TOPIC_CONFIRMACION`. Validar todos los escenarios con `node --test` (`PENDIENTE → ENVIADO → CONFIRMADO`).
+* **Paso 5 — Firmware `main.cpp` (Compilación):** Aplicar los parches de seguridad de la Sección 4 en `main.cpp`, implementar `procesarComandoEntrante()` sobre `GPIO 27` con `ArduinoJson` y `millis()`, y verificar compilación limpia con PlatformIO (`pio run`) para entregarlo listo al equipo de Hardware.
+* **Paso 6 (Opcional):** Al cerrar el Paso 5, agregar script ligero sobre `v_dataset_ia` que escriba `RECOMENDACION` y `ANOMALIA` en `inv.prediccion_ia` sin tocar actuadores.
+
+Arrancamos ejecutando únicamente el **Paso 1** y verificando que las pruebas de base de datos pasen antes de avanzar al Paso 2.

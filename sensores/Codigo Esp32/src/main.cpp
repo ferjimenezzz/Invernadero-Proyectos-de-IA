@@ -1,3 +1,10 @@
+// =========================================================================
+// Firmware ESP32 · Invernadero de Albahaca
+// - Riego controlado exclusivamente por comandos MQTT remotos (ArduinoJson).
+// - Apagado autónomo no bloqueante mediante millis() según duracion_s.
+// - Candado físico local por tanque vacío (<= 15 %) o falla de HC-SR04.
+// - Relé de lógica inversa en GPIO 27: LOW = ENCENDIDO, HIGH = APAGADO.
+// =========================================================================
 #include <Arduino.h>
 #include <Wire.h>
 #include <BH1750.h>
@@ -8,6 +15,7 @@
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
+#include <ArduinoJson.h>
 #include <queue>
 
 // ==========================================
@@ -66,6 +74,33 @@ DallasTemperature sensorTempSuelo(&oneWire);
 
 // --- PIN ACTUADOR (BORNERA DE RELÉ / SISTEMA DE RIEGO) ---
 const int PIN_RELEVADOR = 27;
+const uint8_t RELE_ON   = LOW;   // Relé de lógica inversa: LOW activa la bomba
+const uint8_t RELE_OFF  = HIGH;  // HIGH mantiene la bomba apagada
+
+bool bombaEncendida = false;
+const char* motivoBomba = "EN_ESPERA";
+unsigned long inicioRiegoMs = 0;
+unsigned long duracionRiegoMs = 0;
+long comandoActivoId = -1;
+long ultimoIdProcesado = -1;
+
+bool tanqueBloqueado = true;
+const char* motivoBloqueoTanque = "SIN_LECTURA_TANQUE";
+
+const unsigned long DURACION_DEFECTO_S = 10UL;
+const unsigned long DURACION_MAX_S     = 3600UL;
+
+void bombaEncender() {
+  digitalWrite(PIN_RELEVADOR, RELE_ON);
+  bombaEncendida = true;
+}
+
+void bombaApagar(const char* motivo) {
+  digitalWrite(PIN_RELEVADOR, RELE_OFF);
+  bombaEncendida = false;
+  duracionRiegoMs = 0;
+  motivoBomba = motivo;
+}
 
 // Calibración
 const int AIRE_CRUDO = 2450;
@@ -98,17 +133,30 @@ const unsigned long TIMEOUT_ECO_US = 30000UL;
 // ==========================================
 // FUNCIONES DE CONECTIVIDAD DE COMANDOS Y CONFIRMACIÓN
 // ==========================================
-void publicarConfirmacionComando(const String& payloadRecibido, const char* estadoEjecucion) {
+void publicarConfirmacion(long id, const char* accion, const char* estado, const char* motivo, long duracionS) {
   if (!client.connected()) {
     Serial.println("[MQTT] No conectado: no se pudo enviar confirmación al topic de confirmación.");
     return;
   }
 
-  String confirmacion = "{";
-  confirmacion += "\"nodo_id\":\"invernadero_albahaca_01\",";
-  confirmacion += "\"estado\":\"" + String(estadoEjecucion) + "\",";
-  confirmacion += "\"comando_recibido\":" + payloadRecibido;
-  confirmacion += "}";
+  JsonDocument doc;
+  doc["nodo_id"] = "invernadero_albahaca_01";
+  if (id >= 0) {
+    doc["id"] = id;
+  }
+  doc["actuador"] = "bomba_riego";
+  doc["accion"] = accion;
+  doc["estado"] = estado;
+  if (motivo != nullptr && motivo[0] != '\0') {
+    doc["motivo"] = motivo;
+  }
+  if (duracionS >= 0) {
+    doc["duracion_s"] = duracionS;
+  }
+  doc["bomba_encendida"] = bombaEncendida;
+
+  String confirmacion;
+  serializeJson(doc, confirmacion);
 
   if (client.publish(TOPIC_CONFIRMACION, confirmacion.c_str())) {
     Serial.print("[MQTT] Confirmación enviada a ");
@@ -120,16 +168,86 @@ void publicarConfirmacionComando(const String& payloadRecibido, const char* esta
   }
 }
 
+void verificarTemporizadorBomba() {
+  if (bombaEncendida && duracionRiegoMs > 0 && (millis() - inicioRiegoMs) >= duracionRiegoMs) {
+    long idFinalizado = comandoActivoId;
+    comandoActivoId = -1;
+    bombaApagar("DURACION_COMPLETADA");
+    Serial.println("[RIEGO] Temporizador cumplido: bomba apagada autónomamente.");
+    publicarConfirmacion(idFinalizado, "APAGAR", "FINALIZADO", "DURACION_COMPLETADA", -1);
+  }
+}
+
+void aplicarCandadoTanque() {
+  if (tanqueBloqueado && bombaEncendida) {
+    long idCortado = comandoActivoId;
+    comandoActivoId = -1;
+    bombaApagar(motivoBloqueoTanque);
+    Serial.print("[SEGURIDAD] Candado local de tanque activado: ");
+    Serial.println(motivoBloqueoTanque);
+    publicarConfirmacion(idCortado, "APAGAR", "APAGADO_SEGURIDAD", motivoBloqueoTanque, -1);
+  }
+}
+
 void procesarComandoEntrante(const String& payload) {
   Serial.print("[MQTT] Comando recibido en ");
   Serial.print(TOPIC_COMANDOS);
   Serial.print(": ");
   Serial.println(payload);
 
-  // Punto de integración reservado para el equipo de automatización:
-  // aquí se despachará o ejecutará la lógica del actuador según el comando recibido.
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, payload);
+  if (err) {
+    publicarConfirmacion(-1, "", "FALLIDO", "JSON_INVALIDO", -1);
+    return;
+  }
 
-  publicarConfirmacionComando(payload, "RECIBIDO_Y_EJECUTADO");
+  long id = doc["id"] | -1L;
+  const char* actuador = doc["actuador"] | "bomba_riego";
+  const char* accion = doc["accion"] | "";
+  long dur = doc["duracion_s"] | 0L;
+
+  if (strcmp(actuador, "bomba_riego") != 0) {
+    publicarConfirmacion(id, accion, "FALLIDO", "ACTUADOR_DESCONOCIDO", -1);
+    return;
+  }
+
+  if (id >= 0 && id == ultimoIdProcesado && (strcmp(accion, "ENCENDER") == 0 || strcmp(accion, "APAGAR") == 0)) {
+    publicarConfirmacion(id, accion, "CONFIRMADO", nullptr, -1);
+    return;
+  }
+
+  if (strcmp(accion, "APAGAR") == 0) {
+    bombaApagar("COMANDO_REMOTO_APAGAR");
+    comandoActivoId = -1;
+    if (id >= 0) ultimoIdProcesado = id;
+    publicarConfirmacion(id, "APAGAR", "CONFIRMADO", nullptr, -1);
+    return;
+  }
+
+  if (strcmp(accion, "ENCENDER") == 0) {
+    if (tanqueBloqueado) {
+      bombaApagar(motivoBloqueoTanque);
+      comandoActivoId = -1;
+      publicarConfirmacion(id, "ENCENDER", "FALLIDO", motivoBloqueoTanque, -1);
+      return;
+    }
+
+    if (dur <= 0) dur = (long)DURACION_DEFECTO_S;
+    if ((unsigned long)dur > DURACION_MAX_S) dur = (long)DURACION_MAX_S;
+
+    bombaEncender();
+    motivoBomba = "COMANDO_REMOTO";
+    inicioRiegoMs = millis();
+    duracionRiegoMs = (unsigned long)dur * 1000UL;
+    comandoActivoId = id;
+    if (id >= 0) ultimoIdProcesado = id;
+
+    publicarConfirmacion(id, "ENCENDER", "CONFIRMADO", nullptr, dur);
+    return;
+  }
+
+  publicarConfirmacion(id, accion, "FALLIDO", "ACCION_DESCONOCIDA", -1);
 }
 
 void callbackMQTT(char* topic, byte* payload, unsigned int length) {
@@ -199,6 +317,7 @@ void conectarWiFi() {
   int intentos = 0;
   while (WiFi.status() != WL_CONNECTED && intentos < 20) {
     delay(500);
+    verificarTemporizadorBomba();
     Serial.print(".");
     intentos++;
   }
@@ -304,6 +423,17 @@ String construirJSON() {
     }
   }
 
+  if (!distanciaValida) {
+    tanqueBloqueado = true;
+    motivoBloqueoTanque = "ERROR_ULTRASONICO";
+  } else if (pct_agua <= 15) {
+    tanqueBloqueado = true;
+    motivoBloqueoTanque = "ALERTA_TANQUE_VACIO";
+  } else {
+    tanqueBloqueado = false;
+  }
+  aplicarCandadoTanque();
+
   // Construcción manual del JSON
   String json = "{";
   json += "\"nodo_id\":\"invernadero_albahaca_01\",";
@@ -332,10 +462,8 @@ String construirJSON() {
   json += "\"nivel_llenado_pct\":" + String(distanciaValida ? pct_agua : 0) + ",";
   json += "\"estado\":\"" + String(agua_estado) + "\"},";
 
-  // 5. Suelo Superficie y Cálculo para Riego
+  // 5. Suelo Superficie
   json += "\"suelo_superficie\":[";
-  float suma_humedad = 0;
-  int sensores_validos = 0;
 
   for (int i = 0; i < 3; i++) {
     int valor_crudo = analogRead(PINES_SUELO[i]);
@@ -357,11 +485,6 @@ String construirJSON() {
       } else if (pct_suelo < 35) { suelo_estado = "RIEGO_NECESARIO"; }
       else if (pct_suelo <= 75)  { suelo_estado = "OPTIMO"; }
       else { suelo_estado = "PELIGRO_INUNDACION"; }
-
-      if (sueloValido) {
-        suma_humedad += pct_suelo;
-        sensores_validos++;
-      }
     }
 
     json += "{";
@@ -374,41 +497,12 @@ String construirJSON() {
   json += "]";
   json += "},";
 
-  // ==========================================
-  // LÓGICA DE ACTIVACIÓN DE RIEGO (RELEVADOR)
-  // ==========================================
-  String estado_bomba = "APAGADO";
-  String motivo_bomba = "HUMEDAD_OPTIMA";
-
-  if (distanciaValida && pct_agua <= 15) {
-    digitalWrite(PIN_RELEVADOR, HIGH); // Apagar por seguridad
-    motivo_bomba = "ALERTA_TANQUE_VACIO";
-  } else if (sensores_validos > 0) {
-    float prom_humedad = suma_humedad / sensores_validos;
-    if (prom_humedad < 35.0f) {
-      digitalWrite(PIN_RELEVADOR, LOW); // Encender bomba (Lógica inversa)
-      estado_bomba = "ENCENDIDO";
-      motivo_bomba = "HUMEDAD_SUSTRATO_BAJA";
-    } else if (prom_humedad >= 75.0f) {
-      digitalWrite(PIN_RELEVADOR, HIGH); // Apagar bomba
-      estado_bomba = "APAGADO";
-      motivo_bomba = "HUMEDAD_OPTIMA";
-    } else {
-      bool estaEncendida = (digitalRead(PIN_RELEVADOR) == LOW);
-      estado_bomba = estaEncendida ? "ENCENDIDO" : "APAGADO";
-      motivo_bomba = "RANGO_ESTABLE";
-    }
-  } else {
-    digitalWrite(PIN_RELEVADOR, HIGH);
-    motivo_bomba = "ERROR_SENSORES_SUELO";
-  }
-
   json += "\"actuadores\":{";
   json += "\"bomba_riego\":{";
   json += "\"tipo\":\"Mini_Bomba_Sumergible_5V\",";
   json += "\"pin\":" + String(PIN_RELEVADOR) + ",";
-  json += "\"estado\":\"" + estado_bomba + "\",";
-  json += "\"motivo\":\"" + motivo_bomba + "\"";
+  json += "\"estado\":\"" + String(bombaEncendida ? "ENCENDIDO" : "APAGADO") + "\",";
+  json += "\"motivo\":\"" + String(motivoBomba) + "\"";
   json += "}}}";
 
   return json;
@@ -423,7 +517,7 @@ void setup() {
 
   // Iniciar Relevador (Siempre HIGH/Apagado por seguridad al arrancar)
   pinMode(PIN_RELEVADOR, OUTPUT);
-  digitalWrite(PIN_RELEVADOR, HIGH);
+  bombaApagar("ARRANQUE_SEGURO");
 
   analogReadResolution(12);
   analogSetAttenuation(ADC_11db);
@@ -450,7 +544,7 @@ void setup() {
 
   espClient.setInsecure();
   client.setServer(MQTT_BROKER, MQTT_PORT);
-  client.setBufferSize(1024);
+  client.setBufferSize(1536);
   client.setCallback(callbackMQTT);
 
   Serial.println("SISTEMA INVERNADERO AGRONÓMICO ROBUSTO INICIALIZADO (CON RIEGO)");
@@ -460,6 +554,7 @@ void setup() {
 // LOOP
 // ==========================================
 void loop() {
+  verificarTemporizadorBomba();
   if (WiFi.status() != WL_CONNECTED) { conectarWiFi(); }
   if (WiFi.status() == WL_CONNECTED && !client.connected()) { reconectarMQTT(); }
   if (client.connected()) { client.loop(); }
